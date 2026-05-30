@@ -1,0 +1,6 @@
+{
+  "name": "Metasploit Lab GUI",
+  "description": "An interactive, professional multi-window GUI and simulation dashboard for Metasploit Pro, designed for cybersecurity researchers, PhD students, and advanced security analyst workspaces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
