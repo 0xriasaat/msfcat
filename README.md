@@ -104,4 +104,6 @@ This tool is intended for **authorized penetration testing, security research, a
 
 ## License
 
-MIT
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Contributions are welcome — by submitting a contribution you agree it is licensed under Apache 2.0.
