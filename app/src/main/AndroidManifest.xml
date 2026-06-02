@@ -29,12 +29,12 @@
         </activity>
 
         <service
-            android:name="com.example.service.ConnectionService"
+            android:name="me.riasaat.msfcat.service.ConnectionService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
         <receiver
-            android:name="com.example.widget.MsfWidgetProvider"
+            android:name="me.riasaat.msfcat.widget.MsfWidgetProvider"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
