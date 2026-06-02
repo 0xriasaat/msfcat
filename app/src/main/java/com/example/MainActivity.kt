@@ -1,5 +1,6 @@
 package com.example
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -38,6 +39,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Provide an application context to the on-device GenAI (AICore) client.
         GemmaRepository.initialize(this)
+        // Restore the last-used msfrpcd connection details so the fields prefill.
+        MsfRepository.initPersistence(this)
+        // Ask for notification permission (Android 13+) so status/session alerts can show.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
         enableEdgeToEdge()
         setContent {
             MyApplicationTheme {
@@ -59,6 +68,7 @@ enum class ActiveScreenTab {
     NETWORK_TOPOLOGY,
     MODULES,
     LISTENERS,
+    AUTOMATION,
     TERMINALS,
     SESSIONS
 }
@@ -80,6 +90,14 @@ fun MainCyberLabNavigator(modifier: Modifier = Modifier) {
     val listeners by MsfRepository.listeners.collectAsStateWithLifecycle()
     val msfConsoles by MsfRepository.msfConsoles.collectAsStateWithLifecycle()
     val selectedConsoleId by MsfRepository.selectedConsoleId.collectAsStateWithLifecycle()
+    val availablePayloads by MsfRepository.availablePayloads.collectAsStateWithLifecycle()
+    val availableEncoders by MsfRepository.availableEncoders.collectAsStateWithLifecycle()
+    val generatedPayloads by MsfRepository.generatedPayloads.collectAsStateWithLifecycle()
+    val payloadGenInProgress by MsfRepository.payloadGenInProgress.collectAsStateWithLifecycle()
+    val payloadHostState by MsfRepository.payloadHost.collectAsStateWithLifecycle()
+    val scripts by MsfRepository.scripts.collectAsStateWithLifecycle()
+    val workflows by MsfRepository.workflows.collectAsStateWithLifecycle()
+    val workflowRun by MsfRepository.workflowRun.collectAsStateWithLifecycle()
 
     // On-device (AICore) model availability + selection
     val onDeviceModels by GemmaRepository.modelOptions.collectAsStateWithLifecycle()
@@ -181,6 +199,7 @@ fun MainCyberLabNavigator(modifier: Modifier = Modifier) {
                         ActiveScreenTab.NETWORK_TOPOLOGY to ("Topology" to Icons.Default.Hub),
                         ActiveScreenTab.MODULES to ("Modules" to Icons.Default.SettingsApplications),
                         ActiveScreenTab.LISTENERS to ("Listeners" to Icons.Default.Hearing),
+                        ActiveScreenTab.AUTOMATION to ("Automation" to Icons.Default.PlaylistPlay),
                         ActiveScreenTab.TERMINALS to ("Terminals" to Icons.Default.Terminal),
                         ActiveScreenTab.SESSIONS to ("Sessions" to Icons.Default.Dns)
                     ).forEach { (tab, details) ->
@@ -388,18 +407,8 @@ fun MainCyberLabNavigator(modifier: Modifier = Modifier) {
                                 onHostActionClick = { hostObj, action ->
                                     when (action) {
                                         "scan" -> {
-                                            MsfRepository.addTask(
-                                                "Class Subnet Sweep",
-                                                "RUNNING",
-                                                "Launching discoveries discovery scan targeting specific IP address ${hostObj.ip}..."
-                                            )
                                             coroutineScope.launch {
-                                                delay(1500)
-                                                MsfRepository.addTask(
-                                                    "Class Subnet Sweep Completed",
-                                                    "COMPLETED",
-                                                    "Sweep finished. Open ports discovered on target server node ${hostObj.name}."
-                                                )
+                                                MsfRepository.scanTarget(hostObj.ip, "Service / Version")
                                             }
                                         }
                                         "exploit" -> {
@@ -430,6 +439,13 @@ fun MainCyberLabNavigator(modifier: Modifier = Modifier) {
                                             }
                                         }
                                     }
+                                },
+                                onScanRequest = { target, profile ->
+                                    coroutineScope.launch { MsfRepository.scanTarget(target, profile) }
+                                },
+                                onOpenModule = { modulePath, targetIp ->
+                                    MsfRepository.selectModule(modulePath, targetIp)
+                                    currentTab = ActiveScreenTab.MODULES
                                 }
                             )
                         }
@@ -444,9 +460,9 @@ fun MainCyberLabNavigator(modifier: Modifier = Modifier) {
                                     MsfRepository.updateSelectedModuleOption(optionKey, newVal)
                                 },
                                 onLaunchExploit = { mod ->
-                                    val defaultTargetIp = mod.options["RHOSTS"]?.currentValue ?: "10.150.21.12"
+                                    val targetIp = (mod.options["RHOSTS"] ?: mod.options["RHOST"])?.currentValue.orEmpty()
                                     coroutineScope.launch {
-                                        val sessionCreated = MsfRepository.executeSimulatedExploit(mod, defaultTargetIp)
+                                        val sessionCreated = MsfRepository.executeExploit(mod, targetIp)
                                         if (sessionCreated != null) {
                                             delay(1000)
                                             currentTab = ActiveScreenTab.TERMINALS
@@ -495,11 +511,41 @@ fun MainCyberLabNavigator(modifier: Modifier = Modifier) {
                         ActiveScreenTab.LISTENERS -> {
                             ListenersScreen(
                                 listeners = listeners,
-                                onCreateListener = { name, payload, port ->
-                                    MsfRepository.createListener(name, payload, port)
+                                onCreateListener = { name, payload, port, lhost, autoCmds ->
+                                    MsfRepository.createListener(name, payload, port, lhost, autoCommands = autoCmds)
                                 },
                                 onToggleListener = { MsfRepository.toggleListener(it) },
-                                onDeleteListener = { MsfRepository.deleteListener(it) }
+                                onDeleteListener = { MsfRepository.deleteListener(it) },
+                                onEditListener = { id, name, payload, port, lhost, autoCmds ->
+                                    MsfRepository.editListener(id, name, payload, port, lhost, autoCommands = autoCmds)
+                                },
+                                savedScripts = scripts,
+                                availablePayloads = availablePayloads,
+                                availableEncoders = availableEncoders,
+                                generatedPayloads = generatedPayloads,
+                                payloadGenInProgress = payloadGenInProgress,
+                                onGeneratePayload = { opts ->
+                                    coroutineScope.launch { MsfRepository.generatePayload(opts) }
+                                },
+                                payloadHostState = payloadHostState,
+                                onHostPayload = { gp -> MsfRepository.hostPayload(gp) },
+                                onStopHostingPayload = { MsfRepository.stopHostingPayload() }
+                            )
+                        }
+                        ActiveScreenTab.AUTOMATION -> {
+                            AutomationScreen(
+                                scripts = scripts,
+                                onAddScript = { name, body -> MsfRepository.addScript(name, body) },
+                                onUpdateScript = { id, name, body -> MsfRepository.updateScript(id, name, body) },
+                                onDeleteScript = { id -> MsfRepository.deleteScript(id) },
+                                onRunInConsole = { body -> MsfRepository.runResourceInConsole(body) },
+                                workflows = workflows,
+                                onSaveWorkflow = { wf -> MsfRepository.saveWorkflow(wf) },
+                                onDeleteWorkflow = { id -> MsfRepository.deleteWorkflow(id) },
+                                workflowRun = workflowRun,
+                                onRunWorkflow = { wf -> coroutineScope.launch { MsfRepository.runWorkflow(wf) } },
+                                onClearRun = { MsfRepository.clearWorkflowRun() },
+                                onImport = { kind, path, content -> MsfRepository.importArtifact(kind, path, content) }
                             )
                         }
                         ActiveScreenTab.SESSIONS -> {
@@ -516,7 +562,9 @@ fun MainCyberLabNavigator(modifier: Modifier = Modifier) {
                                 },
                                 onImportNmapContent = { textContent ->
                                     MsfRepository.importNmapScan(textContent)
-                                }
+                                },
+                                savedScripts = scripts,
+                                onRunResource = { sessId, body -> MsfRepository.runResourceOnSession(sessId, body) }
                             )
                         }
                     }

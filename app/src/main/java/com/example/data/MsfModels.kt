@@ -172,10 +172,95 @@ data class Listener(
     val name: String, // e.g., exploit/multi/handler
     val payload: String, // e.g., windows/meterpreter/reverse_tcp
     val port: Int,
+    val lhost: String = "0.0.0.0",
     val protocol: String = "tcp",
     val activePayloadsCount: Int = 1,
     val associatedSessionIds: List<String> = emptyList(),
-    val isRunning: Boolean = true
+    val isRunning: Boolean = true,
+    /** Commands auto-run on a new meterpreter session via the handler's AutoRunScript. */
+    val autoCommands: List<String> = emptyList()
+)
+
+/** A saved resource (rc) script: a named list of commands (newline-separated [body]). */
+data class RcScript(
+    val id: String,
+    val name: String,
+    val body: String
+)
+
+enum class WorkflowStepType { EXPLOIT, AUXILIARY, POST, COMMANDS, SCRIPT }
+
+/** One step in an automated workflow/playbook. */
+data class WorkflowStep(
+    val type: WorkflowStepType,
+    val modulePath: String = "",
+    val options: Map<String, String> = emptyMap(),
+    val targetIp: String = "",
+    val commands: List<String> = emptyList(),
+    val scriptId: String = ""
+)
+
+/** An ordered, named list of steps run automatically by the workflow engine. */
+data class Workflow(
+    val id: String,
+    val name: String,
+    val steps: List<WorkflowStep> = emptyList()
+)
+
+/** Live progress of a running workflow, surfaced to the UI. */
+data class WorkflowRunState(
+    val workflowId: String,
+    val workflowName: String,
+    val currentStep: Int,
+    val total: Int,
+    val status: String,            // RUNNING / COMPLETED / FAILED
+    val log: List<String> = emptyList()
+)
+
+/** Kinds of custom artifact that can be imported onto the MSF host. */
+enum class ArtifactKind { EXPLOIT_MODULE, AUX_MODULE, POST_MODULE, PAYLOAD_MODULE, PLUGIN, METERPRETER_SCRIPT }
+
+/**
+ * Advanced options for msfvenom-style payload generation, mapped to MSF RPC datastore keys
+ * passed to `module.execute("payload", <name>, opts)`.
+ */
+data class PayloadGenOptions(
+    val payload: String = "windows/meterpreter/reverse_tcp",
+    val lhost: String = "",
+    val lport: String = "4444",
+    val format: String = "exe",        // exe, elf, raw, psh, python, raw, dll, war, hex, c, ...
+    val encoder: String = "",          // e.g. x86/shikata_ga_nai (blank = none)
+    val iterations: String = "1",      // encoder iterations
+    val badChars: String = "",         // e.g. \x00\x0a\x0d
+    val nopSledSize: String = "",      // prepend NOP sled length
+    val template: String = "",         // template executable path on the MSF host
+    val keepTemplate: Boolean = false, // KeepTemplateWorking
+    val extraOptions: String = ""      // free-form KEY=VALUE pairs, space/newline separated
+)
+
+/** State of the embedded HTTP server hosting a generated payload for target download. */
+data class PayloadHostState(
+    val active: Boolean = false,
+    val url: String = "",
+    val filename: String = "",
+    val port: Int = 8080,
+    /** id of the GeneratedPayload currently being hosted (so the right card shows "Stop"). */
+    val payloadId: String = "",
+    val error: String? = null
+)
+
+/** Result of a payload generation request. */
+data class GeneratedPayload(
+    val id: String,
+    val payload: String,
+    val format: String,
+    val encoder: String,
+    val sizeBytes: Int,
+    val timestamp: String,
+    /** Base64 of the generated raw bytes (so binary formats stay intact). */
+    val base64: String,
+    /** Human-readable preview (hex for binary formats, text otherwise). */
+    val preview: String
 )
 
 data class MsfConsoleInstance(

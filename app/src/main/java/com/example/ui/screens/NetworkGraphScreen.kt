@@ -32,16 +32,25 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.*
+import kotlinx.coroutines.launch
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun NetworkGraphScreen(
     workspace: Workspace?,
     onHostPositionChanged: (String, Float, Float) -> Unit,
-    onHostActionClick: (Host, String) -> Unit // Actions: "scan", "exploit", "shell", "pivot"
+    onHostActionClick: (Host, String) -> Unit, // Actions: "scan", "exploit", "shell", "pivot"
+    onScanRequest: (target: String, profile: String) -> Unit = { _, _ -> },
+    onOpenModule: (modulePath: String, targetIp: String) -> Unit = { _, _ -> }
 ) {
+    val coroutineScope = rememberCoroutineScope()
     var selectedHost by remember { mutableStateOf<Host?>(null) }
     var viewMode by remember { mutableStateOf(0) } // 0 = Map, 1 = List
+
+    // Scan dialog + Find-Attacks dialog state.
+    var showScanDialog by remember { mutableStateOf(false) }
+    var attacksForHost by remember { mutableStateOf<Host?>(null) }
+    var attackResults by remember { mutableStateOf<List<MetasploitModule>?>(null) } // null = loading
     
     // Track hosts coordinate list so we can draw connecting wires effortlessly
     val hostsList = workspace?.hosts ?: emptyList()
@@ -150,12 +159,24 @@ fun NetworkGraphScreen(
                             fontSize = 10.sp
                         )
                         Text(
-                            text = "Target: 10.150.21.0/24 | Pivot: 10.150.22.0/24",
+                            text = "${workspace?.name ?: "(no workspace)"} · ${hostsList.size} host(s)",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = Color.White,
                             fontSize = 10.sp
                         )
+                    }
+
+                    Button(
+                        onClick = { showScanDialog = true },
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A8A), contentColor = Color.White),
+                        modifier = Modifier.padding(end = 8.dp)
+                    ) {
+                        Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Scan", fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
 
                     Row(
@@ -519,6 +540,21 @@ fun NetworkGraphScreen(
                                         }
                                     }
 
+                                    Button(
+                                        onClick = {
+                                            attacksForHost = h
+                                            attackResults = null
+                                            coroutineScope.launch { attackResults = MsfRepository.findAttacks(h) }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6A1B9A), contentColor = Color.White),
+                                        modifier = Modifier.weight(1.3f)
+                                    ) {
+                                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Find Attacks", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+
                                     if (h.activeSessionId != null) {
                                         Button(
                                             onClick = { onHostActionClick(h, "shell") },
@@ -744,6 +780,20 @@ fun NetworkGraphScreen(
                                         Text("Exploit", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
+                                Button(
+                                    onClick = {
+                                        attacksForHost = host
+                                        attackResults = null
+                                        coroutineScope.launch { attackResults = MsfRepository.findAttacks(host) }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6A1B9A), contentColor = Color.White),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.padding(end = 8.dp)
+                                ) {
+                                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Find Attacks", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
                                 if (host.activeSessionId != null) {
                                     Button(
                                         onClick = { onHostActionClick(host, "shell") },
@@ -773,5 +823,101 @@ fun NetworkGraphScreen(
         }
 
         // View switch row is now integrated in the unified controller above to prevent overlaps.
+
+        // ---- Scan dialog ----
+        if (showScanDialog) {
+            var target by remember { mutableStateOf("") }
+            var profile by remember { mutableStateOf("Service / Version") }
+            val profiles = listOf("Service / Version", "Quick (top ports)", "Ping sweep", "Full TCP", "Intense")
+            AlertDialog(
+                onDismissRequest = { showScanDialog = false },
+                title = { Text("Nmap Scan") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Runs db_nmap on the connected MSF host; results are imported into the current workspace.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = target,
+                            onValueChange = { target = it },
+                            label = { Text("Target (IP, range, or CIDR)") },
+                            placeholder = { Text("e.g. 10.114.220.0/24") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text("Profile", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            profiles.forEach { p ->
+                                val sel = profile == p
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (sel) MaterialTheme.colorScheme.primary else Color(0xFF263238))
+                                        .clickable { profile = p }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(p, fontSize = 10.sp, color = if (sel) Color.White else Color.LightGray)
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = target.isNotBlank(),
+                        onClick = { onScanRequest(target.trim(), profile); showScanDialog = false }
+                    ) { Text("Start Scan") }
+                },
+                dismissButton = { TextButton(onClick = { showScanDialog = false }) { Text("Cancel") } }
+            )
+        }
+
+        // ---- Find Attacks results dialog ----
+        attacksForHost?.let { host ->
+            AlertDialog(
+                onDismissRequest = { attacksForHost = null; attackResults = null },
+                title = { Text("Find Attacks · ${host.ip}") },
+                text = {
+                    val results = attackResults
+                    when {
+                        results == null -> {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Searching MSF for matching exploits…")
+                            }
+                        }
+                        results.isEmpty() -> Text("No matching exploit modules found for this host's services.")
+                        else -> {
+                            androidx.compose.foundation.lazy.LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.heightIn(max = 380.dp)
+                            ) {
+                                items(results) { mod ->
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFF1A1F30))
+                                            .clickable {
+                                                onOpenModule(mod.path, host.ip)
+                                                attacksForHost = null; attackResults = null
+                                            }
+                                            .padding(10.dp)
+                                    ) {
+                                        Text(mod.path, fontSize = 11.sp, color = Color.White,
+                                            fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                                        Text("rank: ${mod.rank}", fontSize = 9.sp, color = Color(0xFF80DEEA))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { attacksForHost = null; attackResults = null }) { Text("Close") } }
+            )
+        }
     }
 }

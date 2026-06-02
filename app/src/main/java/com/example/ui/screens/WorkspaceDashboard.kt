@@ -14,9 +14,17 @@ import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.AutofillNode
+import androidx.compose.ui.autofill.AutofillType
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalAutofill
+import androidx.compose.ui.platform.LocalAutofillTree
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -27,7 +35,31 @@ import com.example.data.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+/**
+ * Wire a text field into Android's Autofill framework so Google Password Manager / Samsung Pass
+ * can save and fill it (e.g. the msfrpcd host as the "username" and the token as the "password").
+ * Uses the stable experimental Compose autofill API (Compose UI 1.7.x).
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun Modifier.autofill(
+    autofillTypes: List<AutofillType>,
+    onFill: (String) -> Unit
+): Modifier {
+    val autofill = LocalAutofill.current
+    val autofillNode = remember { AutofillNode(onFill = onFill, autofillTypes = autofillTypes) }
+    LocalAutofillTree.current += autofillNode
+    return this
+        .onGloballyPositioned { autofillNode.boundingBox = it.boundsInWindow() }
+        .onFocusChanged { focusState ->
+            autofill?.run {
+                if (focusState.isFocused) requestAutofillForNode(autofillNode)
+                else cancelAutofillForNode(autofillNode)
+            }
+        }
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun WorkspaceDashboard(
     config: ServerConfig,
@@ -47,6 +79,10 @@ fun WorkspaceDashboard(
     var portInput by remember { mutableStateOf(config.port.toString()) }
     var sslInput by remember { mutableStateOf(config.useSsl) }
     var tokenInput by remember { mutableStateOf(config.token) }
+
+    // Used to tell the Autofill service the credential is "submitted" so GPM / Samsung Pass
+    // offers to save it when Connect is pressed.
+    val view = androidx.compose.ui.platform.LocalView.current
 
     val isCompact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 600
     var activeSubTab by remember { mutableStateOf(1) }
@@ -84,7 +120,10 @@ fun WorkspaceDashboard(
                     onValueChange = { hostInput = it },
                     label = { Text("RPC Server Host") },
                     leadingIcon = { Icon(Icons.Default.Lan, contentDescription = null) },
-                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .autofill(listOf(AutofillType.Username)) { hostInput = it },
                     shape = RoundedCornerShape(12.dp)
                 )
                 
@@ -120,9 +159,12 @@ fun WorkspaceDashboard(
                 OutlinedTextField(
                     value = tokenInput,
                     onValueChange = { tokenInput = it },
-                    label = { Text("MSFRPC Token") },
+                    label = { Text("MSFRPC Token (user:pass)") },
                     leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
-                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .autofill(listOf(AutofillType.Password)) { tokenInput = it },
                     shape = RoundedCornerShape(12.dp)
                 )
 
@@ -189,6 +231,9 @@ fun WorkspaceDashboard(
                         if (config.connectionStatus == ConnectionStatus.CONNECTED) {
                             onDisconnectClick()
                         } else {
+                            // Signal Autofill that these values are submitted → prompts GPM /
+                            // Samsung Pass to offer saving the host + token.
+                            view.context.getSystemService(android.view.autofill.AutofillManager::class.java)?.commit()
                             onConnectClick(hostInput, portInt, sslInput, tokenInput)
                         }
                     },
@@ -478,7 +523,20 @@ fun WorkspaceDashboard(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("Standard project workspace missing. Please select/reload a workspace.")
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    "No workspace selected (optional)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    "Workspaces only organise hosts, creds and reports. You can use Listeners, Payloads, Modules and Consoles without one — or tap + to create a workspace.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     }
                 }
@@ -735,7 +793,7 @@ fun WorkspaceDashboard(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        "Define a raw pentesting sandbox workspace simulation.",
+                        "Create a new workspace on the connected MSF database to organise hosts, services and credentials.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

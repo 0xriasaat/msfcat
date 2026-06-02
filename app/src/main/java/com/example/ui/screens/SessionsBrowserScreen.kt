@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -26,9 +28,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.*
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.UUID
 
 @Composable
 fun SessionsBrowserScreen(
@@ -37,44 +37,73 @@ fun SessionsBrowserScreen(
     onSessionSelect: (String) -> Unit,
     onSendCommand: (String, String) -> Unit,
     onSwitchToTerminal: (String) -> Unit,
-    onImportNmapContent: (String) -> Unit
+    onImportNmapContent: (String) -> Unit,
+    savedScripts: List<RcScript> = emptyList(),
+    onRunResource: suspend (sessionId: String, body: String) -> String = { _, _ -> "" }
 ) {
     val coroutineScope = rememberCoroutineScope()
     val activeSession = sessions.find { it.id == selectedSessionId }
+    // MSF reports the type as e.g. "meterpreter" / "shell"; match loosely so casing or
+    // extra qualifiers (and the repo's own contains-based logic) stay consistent.
+    fun isMeterpreterType(type: String) = type.contains("meterpreter", ignoreCase = true)
 
     var selectedBrowseTab by remember { mutableStateOf(0) } // 0: SysInfo, 1: File Browser, 2: Processes, 3: Micro-Console
     var showNmapImportDialog by remember { mutableStateOf(false) }
 
     val isCompact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 600
 
-    // Simulated file explorer state
-    var currentPath by remember { mutableStateOf("C:\\Windows\\System32\\config") }
-    val simulatedFiles = remember {
-        mutableStateListOf(
-            "sam.hive" to "262 KB",
-            "system.hive" to "4096 KB",
-            "security.hive" to "512 KB",
-            "passwords.txt" to "12 KB",
-            "lsass_dump.dmp" to "41250 KB",
-            "backdoor_payload.exe" to "1024 KB"
-        )
-    }
-
-    // Simulated process list state
-    val simulatedProcesses = remember {
-        mutableStateListOf(
-            Triple("0", "[System Process]", "SYSTEM"),
-            Triple("4", "System", "SYSTEM"),
-            Triple("420", "lsass.exe", "SYSTEM"),
-            Triple("688", "svchost.exe", "SYSTEM"),
-            Triple("1124", "explorer.exe", "Administrator"),
-            Triple("3152", "httpd.exe", "SYSTEM"),
-            Triple("4101", "cmd.exe", "Administrator")
-        )
-    }
+    // Real Meterpreter-backed filesystem + process browser state.
+    val sessionId = activeSession?.id
+    val isMeterpreterSession = activeSession?.let { isMeterpreterType(it.type) } == true
+    var currentPath by remember(sessionId) { mutableStateOf("") }
+    var fsEntries by remember(sessionId) { mutableStateOf<List<FsEntry>>(emptyList()) }
+    var fsBusy by remember(sessionId) { mutableStateOf(false) }
+    var processes by remember(sessionId) { mutableStateOf<List<ProcEntry>>(emptyList()) }
+    var procBusy by remember(sessionId) { mutableStateOf(false) }
 
     var migrationStatusMsg by remember { mutableStateOf("") }
     var fileActionMsg by remember { mutableStateOf("") }
+
+    // Run-resource-script-on-session dialog state.
+    var showRcDialog by remember { mutableStateOf(false) }
+    var rcRunning by remember { mutableStateOf(false) }
+    var rcOutput by remember { mutableStateOf<String?>(null) }
+
+    fun loadFiles(path: String) {
+        val id = sessionId ?: return
+        coroutineScope.launch {
+            fsBusy = true
+            if (path.isBlank()) {
+                val pwd = MsfRepository.runSessionCommand(id, "pwd").lines()
+                    .map { it.trim() }.lastOrNull { it.isNotEmpty() && !it.startsWith("[-]") }
+                if (!pwd.isNullOrBlank()) currentPath = pwd
+            }
+            val target = currentPath
+            val arg = if (target.isBlank()) "" else " \"$target\""
+            val out = MsfRepository.runSessionCommand(id, "ls$arg")
+            fsEntries = parseLsOutput(out)
+            fsBusy = false
+        }
+    }
+
+    fun loadProcesses() {
+        val id = sessionId ?: return
+        coroutineScope.launch {
+            procBusy = true
+            processes = parsePsOutput(MsfRepository.runSessionCommand(id, "ps"))
+            procBusy = false
+        }
+    }
+
+    // Auto-load the active tab's data from the live session.
+    LaunchedEffect(sessionId, selectedBrowseTab, isMeterpreterSession) {
+        if (sessionId != null && isMeterpreterSession) {
+            when (selectedBrowseTab) {
+                1 -> loadFiles(currentPath)
+                2 -> loadProcesses()
+            }
+        }
+    }
 
     // Left navigation card - lists active sockets
     val sessionsListCard = @Composable { modifier: Modifier ->
@@ -136,7 +165,7 @@ fun SessionsBrowserScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "No active interactive sessions.\nLaunch exploit exploits on topology targets to obtain system gateways.",
+                            text = "No active sessions yet.\nSessions opened here or directly in msfconsole appear automatically (refreshed every few seconds while connected).",
                             color = Color.Gray,
                             textAlign = TextAlign.Center,
                             style = MaterialTheme.typography.bodySmall,
@@ -150,7 +179,7 @@ fun SessionsBrowserScreen(
                     ) {
                         items(sessions) { sess ->
                             val isSelected = sess.id == selectedSessionId
-                            val isMeterpreter = sess.type == "meterpreter"
+                            val isMeterpreter = isMeterpreterType(sess.type)
 
                             Box(
                                 modifier = Modifier
@@ -303,7 +332,7 @@ fun SessionsBrowserScreen(
                         )
                     }
                 }
-            } else if (activeSession.type != "meterpreter") {
+            } else if (!isMeterpreterType(activeSession.type)) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
@@ -364,7 +393,7 @@ fun SessionsBrowserScreen(
                                 )
                             }
                             Spacer(modifier = Modifier.width(12.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "Meterpreter Session: #${activeSession.id}",
                                     style = MaterialTheme.typography.titleMedium,
@@ -377,6 +406,15 @@ fun SessionsBrowserScreen(
                                     color = Color.LightGray,
                                     fontFamily = FontFamily.Monospace
                                 )
+                            }
+                            OutlinedButton(
+                                onClick = { showRcDialog = true },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Default.PlaylistPlay, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Run Script", fontSize = 11.sp)
                             }
                         }
                     }
@@ -426,9 +464,19 @@ fun SessionsBrowserScreen(
                                             colors = CardDefaults.cardColors(containerColor = Color(0xFF161A2A))
                                         ) {
                                             Column(modifier = Modifier.padding(12.dp)) {
-                                                Text("OS Architecture", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
-                                                Text("Windows Server 2012 R2 Standard", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = Color.White)
-                                                Text("x64 kernel (6.2 Build 9200)", style = MaterialTheme.typography.labelSmall, color = Color.LightGray)
+                                                Text("Target Endpoint", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                                                Text(
+                                                    activeSession.targetHostIp.ifBlank { "Unknown host" },
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                                Text(
+                                                    "Session #${activeSession.id} · ${activeSession.type}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.LightGray
+                                                )
                                             }
                                         }
 
@@ -437,13 +485,23 @@ fun SessionsBrowserScreen(
                                             colors = CardDefaults.cardColors(containerColor = Color(0xFF161A2A))
                                         ) {
                                             Column(modifier = Modifier.padding(12.dp)) {
-                                                Text("Administrative Identity UID", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                                                Text("Live Tunnel", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = Color(0xFF4CAF50), modifier = Modifier.size(14.dp))
+                                                    Icon(Icons.Default.SwapHoriz, contentDescription = null, tint = Color(0xFF4CAF50), modifier = Modifier.size(14.dp))
                                                     Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("NT AUTHORITY\\SYSTEM", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = Color(0xFF81C784))
+                                                    Text(
+                                                        activeSession.tunnelString.ifBlank { activeSession.localHostInfo },
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color(0xFF81C784),
+                                                        fontFamily = FontFamily.Monospace
+                                                    )
                                                 }
-                                                Text("Status: Escaled full administrative SYSTEM root privileges", style = MaterialTheme.typography.labelSmall, color = Color.LightGray)
+                                                Text(
+                                                    "Run sysinfo / getuid in the console below for full host & privilege details.",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.LightGray
+                                                )
                                             }
                                         }
                                     }
@@ -462,12 +520,8 @@ fun SessionsBrowserScreen(
                                     ) {
                                         Button(
                                             onClick = {
-                                                coroutineScope.launch {
-                                                    migrationStatusMsg = "Executing simulated SAM registry hash extraction..."
-                                                    delay(1200)
-                                                    onSendCommand(activeSession.id, "hashdump")
-                                                    migrationStatusMsg = "Decrypted administrator database! Credentials exfiltrated to workspace locker successfully."
-                                                }
+                                                onSendCommand(activeSession.id, "hashdump")
+                                                migrationStatusMsg = "Sent 'hashdump' to session #${activeSession.id}. Output appears in the Payload Console tab."
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE57373)),
                                             modifier = Modifier.weight(1f),
@@ -475,17 +529,13 @@ fun SessionsBrowserScreen(
                                         ) {
                                             Icon(Icons.Default.VpnKey, contentDescription = null, modifier = Modifier.size(14.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Extract SAM Hashes", fontSize = 11.sp)
+                                            Text("Dump Hashes", fontSize = 11.sp)
                                         }
 
                                         Button(
                                             onClick = {
-                                                coroutineScope.launch {
-                                                    migrationStatusMsg = "Querying graphic device buffers from target endpoint window managers..."
-                                                    delay(1000)
-                                                    onSendCommand(activeSession.id, "screenshot")
-                                                    migrationStatusMsg = "Captured visual user desktop frames securely on Workspace Evidence Locker."
-                                                }
+                                                onSendCommand(activeSession.id, "screenshot")
+                                                migrationStatusMsg = "Sent 'screenshot' to session #${activeSession.id}. Output appears in the Payload Console tab."
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4DB6AC)),
                                             modifier = Modifier.weight(1f),
@@ -493,7 +543,7 @@ fun SessionsBrowserScreen(
                                         ) {
                                             Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(14.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Sniff Screenshot", fontSize = 11.sp)
+                                            Text("Screenshot", fontSize = 11.sp)
                                         }
                                     }
 
@@ -503,12 +553,8 @@ fun SessionsBrowserScreen(
                                     ) {
                                         Button(
                                             onClick = {
-                                                coroutineScope.launch {
-                                                    migrationStatusMsg = "Building Socks dynamic route forwarding via target gateway tunnel..."
-                                                    delay(1000)
-                                                    onSendCommand(activeSession.id, "pivoting")
-                                                    migrationStatusMsg = "Subnet boundary compromised. Virtual core routes expanded on network matrix topology!"
-                                                }
+                                                onSendCommand(activeSession.id, "run autoroute -p")
+                                                migrationStatusMsg = "Sent 'run autoroute -p' (print pivot routes). Output appears in the Payload Console tab."
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD4E157)),
                                             modifier = Modifier.weight(1f),
@@ -516,16 +562,13 @@ fun SessionsBrowserScreen(
                                         ) {
                                             Icon(Icons.Default.Hub, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color.Black)
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Establish Pivot Tunnel", fontSize = 11.sp, color = Color.Black)
+                                            Text("Pivot Routes", fontSize = 11.sp, color = Color.Black)
                                         }
 
                                         Button(
                                             onClick = {
-                                                coroutineScope.launch {
-                                                    migrationStatusMsg = "Initiating defensive audit report summarization of system vulnerabilities..."
-                                                    delay(800)
-                                                    migrationStatusMsg = "Syllabus summary compiled for reference. PhD Security Assessment updated."
-                                                }
+                                                onSendCommand(activeSession.id, "getuid")
+                                                migrationStatusMsg = "Sent 'getuid'. Output appears in the Payload Console tab."
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF78909C)),
                                             modifier = Modifier.weight(1f),
@@ -533,7 +576,7 @@ fun SessionsBrowserScreen(
                                         ) {
                                             Icon(Icons.Default.AssignmentTurnedIn, contentDescription = null, modifier = Modifier.size(14.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Forensic Audit summary", fontSize = 11.sp)
+                                            Text("Get UID", fontSize = 11.sp)
                                         }
                                     }
 
@@ -560,7 +603,7 @@ fun SessionsBrowserScreen(
                             }
 
                             1 -> {
-                                // Filesystem tab
+                                // Filesystem tab — live Meterpreter `ls` of the target.
                                 Column {
                                     Row(
                                         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -568,10 +611,20 @@ fun SessionsBrowserScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                            Icon(Icons.Default.Folder, contentDescription = null, tint = Color(0xFFFFD54F), modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
+                                            IconButton(
+                                                onClick = {
+                                                    val parent = currentPath.trimEnd('/', '\\')
+                                                        .substringBeforeLast('/').substringBeforeLast('\\')
+                                                    currentPath = if (parent.isBlank()) currentPath else parent
+                                                    loadFiles(currentPath)
+                                                },
+                                                modifier = Modifier.size(24.dp)
+                                            ) {
+                                                Icon(Icons.Default.ArrowUpward, contentDescription = "Up", tint = Color(0xFFFFD54F), modifier = Modifier.size(16.dp))
+                                            }
+                                            Spacer(modifier = Modifier.width(4.dp))
                                             Text(
-                                                text = currentPath,
+                                                text = currentPath.ifBlank { "(loading…)" },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontFamily = FontFamily.Monospace,
                                                 color = Color.White,
@@ -579,79 +632,102 @@ fun SessionsBrowserScreen(
                                             )
                                         }
 
-                                        Button(
-                                            onClick = {
-                                                simulatedFiles.add("phd_assessment_${UUID.randomUUID().toString().take(4)}.json" to "4.2 KB")
-                                                fileActionMsg = "Payload injected successfully: uploaded file into directory $currentPath"
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                                            shape = RoundedCornerShape(6.dp)
-                                        ) {
-                                            Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(12.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Upload File", fontSize = 10.sp)
+                                        if (fsBusy) {
+                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Button(
+                                                onClick = { loadFiles(currentPath) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                                shape = RoundedCornerShape(6.dp)
+                                            ) {
+                                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(12.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Refresh", fontSize = 10.sp)
+                                            }
                                         }
                                     }
 
                                     HorizontalDivider()
 
-                                    LazyColumn(
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        modifier = Modifier.weight(1f).padding(top = 8.dp)
-                                    ) {
-                                        items(simulatedFiles) { (filename, size) ->
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .border(1.dp, Color(0xFF1E2235), RoundedCornerShape(8.dp))
-                                                    .background(Color(0xFF07090F))
-                                                    .padding(10.dp),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(
-                                                        imageVector = if (filename.contains("hive") || filename.contains("dump")) Icons.Default.GridOn
-                                                        else if (filename.contains("txt")) Icons.Default.Description
-                                                        else Icons.Default.PlayForWork,
-                                                        contentDescription = null,
-                                                        tint = Color.LightGray,
-                                                        modifier = Modifier.size(14.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(8.dp))
-                                                    Column {
-                                                        Text(filename, style = MaterialTheme.typography.bodySmall, color = Color.White, fontWeight = FontWeight.Bold)
-                                                        Text("File size: $size", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
-                                                    }
-                                                }
-
-                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                    Button(
-                                                        onClick = {
-                                                            MsfRepository.addEvidence(
-                                                                title = "Meterpreter file exfiltration: $filename",
-                                                                type = "Shell Hash",
-                                                                data = "Simulated Base64 payload block regarding target host configuration parameter.",
-                                                                examinerNotes = "Visual exfiltrated database files inside node container paths."
+                                    if (fsEntries.isEmpty() && !fsBusy) {
+                                        Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                                            Text("No entries (or non-listable path). Tap Refresh.",
+                                                style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                                        }
+                                    } else {
+                                        LazyColumn(
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f).padding(top = 8.dp)
+                                        ) {
+                                            items(fsEntries) { entry ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .border(1.dp, Color(0xFF1E2235), RoundedCornerShape(8.dp))
+                                                        .background(Color(0xFF07090F))
+                                                        .clickable(enabled = entry.isDir) {
+                                                            val sep = if (currentPath.contains('\\')) "\\" else "/"
+                                                            currentPath = currentPath.trimEnd('/', '\\') + sep + entry.name
+                                                            loadFiles(currentPath)
+                                                        }
+                                                        .padding(10.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                                        Icon(
+                                                            imageVector = if (entry.isDir) Icons.Default.Folder else Icons.Default.Description,
+                                                            contentDescription = null,
+                                                            tint = if (entry.isDir) Color(0xFFFFD54F) else Color.LightGray,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(8.dp))
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(entry.name, style = MaterialTheme.typography.bodySmall, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
+                                                            Text(
+                                                                if (entry.isDir) "directory" else "${entry.size} bytes",
+                                                                style = MaterialTheme.typography.labelSmall, color = Color.Gray
                                                             )
-                                                            fileActionMsg = "Successfully exfiltrated $filename. File downloaded to Workspace Evidence Locker!"
-                                                        },
-                                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                                                        contentPadding = PaddingValues(horizontal = 8.dp),
-                                                        shape = RoundedCornerShape(4.dp)
-                                                    ) {
-                                                        Text("Download", fontSize = 9.sp)
+                                                        }
                                                     }
 
-                                                    IconButton(
-                                                        onClick = {
-                                                            simulatedFiles.removeIf { it.first == filename }
-                                                            fileActionMsg = "Permanently deleted and wiped target file index: $filename"
-                                                        },
-                                                        modifier = Modifier.size(24.dp)
-                                                    ) {
-                                                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFEF5350), modifier = Modifier.size(14.dp))
+                                                    if (!entry.isDir) {
+                                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                            Button(
+                                                                onClick = {
+                                                                    val id = sessionId ?: return@Button
+                                                                    val sep = if (currentPath.contains('\\')) "\\" else "/"
+                                                                    val full = currentPath.trimEnd('/', '\\') + sep + entry.name
+                                                                    coroutineScope.launch {
+                                                                        fileActionMsg = "Downloading ${entry.name} to MSF host…"
+                                                                        val out = MsfRepository.runSessionCommand(id, "download \"$full\"")
+                                                                        fileActionMsg = out.lines().lastOrNull { it.isNotBlank() } ?: "download sent."
+                                                                    }
+                                                                },
+                                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                                                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                                                shape = RoundedCornerShape(4.dp)
+                                                            ) {
+                                                                Text("Download", fontSize = 9.sp)
+                                                            }
+
+                                                            IconButton(
+                                                                onClick = {
+                                                                    val id = sessionId ?: return@IconButton
+                                                                    val sep = if (currentPath.contains('\\')) "\\" else "/"
+                                                                    val full = currentPath.trimEnd('/', '\\') + sep + entry.name
+                                                                    coroutineScope.launch {
+                                                                        val out = MsfRepository.runSessionCommand(id, "rm \"$full\"")
+                                                                        fileActionMsg = out.lines().lastOrNull { it.isNotBlank() } ?: "Deleted ${entry.name}."
+                                                                        loadFiles(currentPath)
+                                                                    }
+                                                                },
+                                                                modifier = Modifier.size(24.dp)
+                                                            ) {
+                                                                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFEF5350), modifier = Modifier.size(14.dp))
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -678,77 +754,107 @@ fun SessionsBrowserScreen(
                             }
 
                             2 -> {
-                                // Processes manager tab
+                                // Processes manager tab — live Meterpreter `ps`.
                                 Column {
-                                    Text(
-                                        text = "LIVE REMOTE RUNNING PROCESS LIST DATA",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFF80DEEA),
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(bottom = 6.dp)
-                                    )
-
-                                    LazyColumn(
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                        modifier = Modifier.weight(1f)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        items(simulatedProcesses) { (pid, name, u) ->
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .border(1.dp, Color(0xFF1E2235), RoundedCornerShape(8.dp))
-                                                    .background(Color(0xFF0A0C16))
-                                                    .padding(8.dp),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
+                                        Text(
+                                            text = "LIVE REMOTE PROCESS LIST",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF80DEEA),
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        if (procBusy) {
+                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Button(
+                                                onClick = { loadProcesses() },
+                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                                shape = RoundedCornerShape(6.dp)
                                             ) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Text(
-                                                        text = "PID: $pid",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = Color(0xFF80DEEA),
-                                                        modifier = Modifier.width(60.dp)
-                                                    )
-                                                    Column {
-                                                        Text(name, style = MaterialTheme.typography.bodySmall, color = Color.White, fontWeight = FontWeight.Bold)
-                                                        Text("Owner: $u", style = MaterialTheme.typography.labelSmall, color = Color.LightGray)
-                                                    }
-                                                }
+                                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(12.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("Refresh", fontSize = 10.sp)
+                                            }
+                                        }
+                                    }
 
+                                    if (processes.isEmpty() && !procBusy) {
+                                        Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                                            Text("No process data. Tap Refresh.",
+                                                style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                                        }
+                                    } else {
+                                        LazyColumn(
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            items(processes) { proc ->
                                                 Row(
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .border(1.dp, Color(0xFF1E2235), RoundedCornerShape(8.dp))
+                                                        .background(Color(0xFF0A0C16))
+                                                        .padding(8.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
                                                     verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    // Kill Process CTA
-                                                    Button(
-                                                        onClick = {
-                                                            simulatedProcesses.removeIf { it.first == pid }
-                                                            migrationStatusMsg = "Terminated process $name successfully (SIGKILL PID #$pid)."
-                                                        },
-                                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF5350)),
-                                                        contentPadding = PaddingValues(horizontal = 8.dp),
-                                                        shape = RoundedCornerShape(4.dp)
-                                                    ) {
-                                                        Text("Kill", fontSize = 9.sp)
+                                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = "PID: ${proc.pid}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Color(0xFF80DEEA),
+                                                            modifier = Modifier.width(64.dp)
+                                                        )
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(proc.name.ifBlank { "(unknown)" }, style = MaterialTheme.typography.bodySmall, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
+                                                            if (proc.user.isNotBlank())
+                                                                Text("Owner: ${proc.user}", style = MaterialTheme.typography.labelSmall, color = Color.LightGray, maxLines = 1)
+                                                        }
                                                     }
 
-                                                    // Migrate context to explorer/lsass
-                                                    if (pid != "0" && pid != "4") {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
                                                         Button(
                                                             onClick = {
+                                                                val id = sessionId ?: return@Button
                                                                 coroutineScope.launch {
-                                                                    migrationStatusMsg = "Injecting payload DLL into remote memory threads of $name ($pid)..."
-                                                                    delay(1500)
-                                                                    migrationStatusMsg = "Active migration complete! Operating securely inside hijacked remote thread matrix $name."
+                                                                    val out = MsfRepository.runSessionCommand(id, "kill ${proc.pid}")
+                                                                    migrationStatusMsg = out.lines().lastOrNull { it.isNotBlank() } ?: "Sent kill ${proc.pid}."
+                                                                    loadProcesses()
                                                                 }
                                                             },
-                                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3F51B5)),
+                                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF5350)),
                                                             contentPadding = PaddingValues(horizontal = 8.dp),
                                                             shape = RoundedCornerShape(4.dp)
                                                         ) {
-                                                            Text("Migrate", fontSize = 9.sp)
+                                                            Text("Kill", fontSize = 9.sp)
+                                                        }
+
+                                                        if (proc.pid != "0" && proc.pid != "4") {
+                                                            Button(
+                                                                onClick = {
+                                                                    val id = sessionId ?: return@Button
+                                                                    coroutineScope.launch {
+                                                                        migrationStatusMsg = "Migrating into PID ${proc.pid} (${proc.name})…"
+                                                                        val out = MsfRepository.runSessionCommand(id, "migrate ${proc.pid}")
+                                                                        migrationStatusMsg = out.lines().lastOrNull { it.isNotBlank() } ?: "Sent migrate ${proc.pid}."
+                                                                    }
+                                                                },
+                                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3F51B5)),
+                                                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                                                shape = RoundedCornerShape(4.dp)
+                                                            ) {
+                                                                Text("Migrate", fontSize = 9.sp)
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -855,44 +961,10 @@ fun SessionsBrowserScreen(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "Paste your raw Nmap CLI output or scan XML here. The PhD parser will automatically extract host nodes, OS types, CVE liabilities, and port protocols dynamically.",
+                            text = "Paste raw Nmap XML (nmap -oX) here. It is sent to the connected MSF database via db.import_data, which extracts hosts, OS, ports and services into the current workspace.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-
-                        Text(
-                            text = "Or choose a quick PHD-level simulation sweep template:",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = {
-                                    nmapLog = "Nmap scan report for PROD-APACHE-WEB\nPORT   STATE SERVICE VERSION\n80/tcp open  http    Apache HTTPD 2.4.48 (Debian)\nOS: Debian GNU/Linux"
-                                },
-                                shape = RoundedCornerShape(6.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF263238))
-                            ) {
-                                Text("Web Server (Debian/Apache)", fontSize = 10.sp)
-                            }
-
-                            Button(
-                                onClick = {
-                                    nmapLog = "Nmap scan report for PROD-DB-WIN\nPORT    STATE SERVICE      VERSION\n445/tcp  open  microsoft-ds Active Directory SMB\n1433/tcp open  ms-sql-s     Microsoft SQL Server 2016\nOS: Windows Server 2016"
-                                },
-                                shape = RoundedCornerShape(6.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF263238))
-                            ) {
-                                Text("AD & Database (Windows Server)", fontSize = 10.sp)
-                            }
-                        }
 
                         OutlinedTextField(
                             value = nmapLog,
@@ -922,5 +994,123 @@ fun SessionsBrowserScreen(
                 }
             )
         }
+
+        // Run-resource-script-on-session dialog.
+        if (showRcDialog && activeSession != null) {
+            var rcBody by remember { mutableStateOf("") }
+            var scriptMenu by remember { mutableStateOf(false) }
+            AlertDialog(
+                onDismissRequest = { showRcDialog = false },
+                title = { Text("Run Script on #${activeSession.id}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Each line runs as a Meterpreter command on this session.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (savedScripts.isNotEmpty()) {
+                            Box {
+                                OutlinedButton(onClick = { scriptMenu = true }) {
+                                    Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp)); Text("Load saved script", fontSize = 11.sp)
+                                }
+                                DropdownMenu(expanded = scriptMenu, onDismissRequest = { scriptMenu = false }) {
+                                    savedScripts.forEach { s ->
+                                        DropdownMenuItem(text = { Text(s.name) }, onClick = { rcBody = s.body; scriptMenu = false })
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = rcBody, onValueChange = { rcBody = it },
+                            label = { Text("commands (one per line)") },
+                            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                            modifier = Modifier.fillMaxWidth().height(180.dp)
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !rcRunning && rcBody.isNotBlank(),
+                        onClick = {
+                            rcRunning = true
+                            val sid = activeSession.id
+                            val body = rcBody
+                            coroutineScope.launch {
+                                val out = onRunResource(sid, body)
+                                rcRunning = false
+                                showRcDialog = false
+                                rcOutput = out
+                            }
+                        }
+                    ) {
+                        if (rcRunning) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White); Spacer(Modifier.width(8.dp)) }
+                        Text("Run")
+                    }
+                },
+                dismissButton = { TextButton(onClick = { showRcDialog = false }) { Text("Cancel") } }
+            )
+        }
+
+        rcOutput?.let { out ->
+            AlertDialog(
+                onDismissRequest = { rcOutput = null },
+                title = { Text("Script Output") },
+                text = {
+                    Text(out, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()))
+                },
+                confirmButton = { TextButton(onClick = { rcOutput = null }) { Text("Close") } }
+            )
+        }
     }
 }
+
+/** One entry from a Meterpreter `ls` listing. */
+data class FsEntry(val name: String, val size: String, val isDir: Boolean)
+
+/** One row from a Meterpreter `ps` listing. */
+data class ProcEntry(val pid: String, val name: String, val user: String)
+
+/**
+ * Parse Meterpreter `ls` output. Format is roughly:
+ *   Mode              Size   Type  Last modified              Name
+ *   100666/rw-rw-rw-  262144 fil   2020-01-01 00:00:00 +0000  sam
+ * We locate the first all-digit token (Size), read the Type token after it, and take the
+ * last whitespace token as the Name. Robust enough for lab listings.
+ */
+fun parseLsOutput(out: String): List<FsEntry> =
+    out.lines().mapNotNull { raw ->
+        val line = raw.trim()
+        if (line.isEmpty()) return@mapNotNull null
+        if (line.startsWith("Listing:") || line.startsWith("===") || line.startsWith("---")) return@mapNotNull null
+        if (line.startsWith("Mode") && line.contains("Name")) return@mapNotNull null
+        if (line.startsWith("[-]") || line.startsWith("[*]")) return@mapNotNull null
+        val tokens = line.split(Regex("\\s+"))
+        if (tokens.size < 3) return@mapNotNull null
+        val sizeIdx = tokens.indexOfFirst { it.toLongOrNull() != null }
+        if (sizeIdx < 0) return@mapNotNull null
+        val type = tokens.getOrNull(sizeIdx + 1)?.lowercase() ?: ""
+        val isDir = type.startsWith("dir")
+        val name = tokens.last()
+        if (name == "." || name == "..") return@mapNotNull null
+        FsEntry(name = name, size = tokens[sizeIdx], isDir = isDir)
+    }
+
+/**
+ * Parse Meterpreter `ps` output. Columns: PID PPID Name Arch Session User Path.
+ * Name and User can be absent/contain spaces, so we take PID = first numeric token,
+ * Name = 3rd token (best effort), User = a token containing a domain separator or the 6th.
+ */
+fun parsePsOutput(out: String): List<ProcEntry> =
+    out.lines().mapNotNull { raw ->
+        val line = raw.trim()
+        if (line.isEmpty()) return@mapNotNull null
+        if (line.startsWith("Process") || line.startsWith("===") || line.startsWith("---")) return@mapNotNull null
+        if (line.startsWith("[-]") || line.startsWith("[*]")) return@mapNotNull null
+        val tokens = line.split(Regex("\\s+"))
+        val pid = tokens.getOrNull(0) ?: return@mapNotNull null
+        if (pid.toIntOrNull() == null) return@mapNotNull null
+        val name = tokens.getOrNull(2) ?: ""
+        val user = tokens.firstOrNull { it.contains('\\') }
+            ?: tokens.drop(3).firstOrNull { it.toIntOrNull() == null && !it.startsWith("x") } ?: ""
+        ProcEntry(pid = pid, name = name, user = user)
+    }

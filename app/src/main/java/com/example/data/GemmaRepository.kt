@@ -197,29 +197,21 @@ object GemmaRepository {
      */
     fun generateContent(prompt: String, useOnDeviceModel: Boolean): Flow<String> = flow {
         if (!useOnDeviceModel) {
-            delay(500)
-            emit(buildOfflineResponse(prompt))
+            emit("_On-device AI is turned off. Enable it in the panel to query the Gemma 4 model on the NPU._")
             return@flow
         }
 
-        val gm = try {
-            obtainModel()
-        } catch (t: Throwable) {
-            emit(fallbackBanner("AICore client unavailable: ${t.message}") + buildOfflineResponse(prompt))
-            return@flow
-        }
+        val gm = obtainModel()
 
         // Is the on-device feature ready on this device?
-        val status = gm.checkStatus()
-        when (status) {
+        when (gm.checkStatus()) {
             FeatureStatus.UNAVAILABLE -> {
-                emit(fallbackBanner("On-device Gemma is not available on this device (AICore preview not enrolled or unsupported hardware).") + buildOfflineResponse(prompt))
+                emit("**On-device Gemma is unavailable on this device.** Enrol in the AICore Developer Preview (Galaxy S25/S26) and download the model from the panel.")
                 return@flow
             }
             FeatureStatus.DOWNLOADABLE, FeatureStatus.DOWNLOADING -> {
                 emit("**[On-device Gemma 4 E2B · AICore]** Preparing the NPU model (first-run download)…")
-                // download() streams progress; we just wait for it to finish/fail.
-                gm.download().collect { /* progress states surfaced via AICore */ }
+                gm.download().collect { /* progress surfaced separately via downloadState */ }
             }
             // FeatureStatus.AVAILABLE -> ready to go.
         }
@@ -241,115 +233,16 @@ object GemmaRepository {
             }
         }
     }.catch { t ->
-        emit(fallbackBanner("On-device inference error: ${t.message}") + buildOfflineResponse(prompt))
+        emit("**On-device inference error:** ${t.message}")
     }.flowOn(Dispatchers.IO)
 
-    // ---------------------------------------------------------------------------------------
-    // Prompt priming + offline fallback (educational, sandboxed content)
-    // ---------------------------------------------------------------------------------------
-
     private fun buildPrimedPrompt(userPrompt: String): String = """
-        You are 'AI Security Assistant', an on-device cybersecurity tutor for a sandboxed,
-        simulated penetration-testing lab. Explain penetration testing, CVEs, Metasploit
-        modules, and active-session output in an educational, defensive, analytical manner
-        using Markdown (headers, lists, code blocks). Never output real malicious shellcode.
+        You are 'AI Security Assistant', an on-device cybersecurity tutor for an authorized
+        penetration-testing lab. Explain penetration testing, CVEs, Metasploit modules, and
+        session output in an educational, defensive, analytical manner using Markdown.
         Frame everything as instructional/diagnostic, emphasizing mitigations and detection.
 
         Researcher request:
         $userPrompt
-    """.trimIndent()
-
-    private fun fallbackBanner(reason: String): String =
-        "_[Falling back to offline lab brief — $reason]_\n\n"
-
-    private fun buildOfflineResponse(prompt: String): String = when {
-        prompt.contains("what to do next", ignoreCase = true) ||
-            prompt.contains("recommend next steps", ignoreCase = true) -> """
-            **[Operations Advisory · Offline Lab Brief]**
-
-            ### Recommended Actions for Selected Scope:
-            1. **Lateral Movement Audit**: host `10.150.21.12` is compromised via Session #1000 —
-               use its Meterpreter interface to autoroute and scan `10.150.22.0/24`.
-            2. **Credential Audit**: run `post/windows/gather/hashdump` to assess password strength
-               and identify legacy NTLM reuse.
-            3. **Redundant Listeners**: stand up a fallback listener on `8080` for resilience.
-        """.trimIndent()
-
-        prompt.contains("vulnerable", ignoreCase = true) -> """
-            **[Vulnerability Audit · Offline Lab Brief]**
-
-            - **10.150.21.12 (SEC-SRV-AD-SQL)** — SMB 445/tcp, MS17-010 (EternalBlue). Status: **Compromised** (Session #1000).
-            - **10.150.21.5 (SEC-SRV-WEB-LINUX)** — Apache/Tomcat 80/tcp, weak `tomcat:tomcat` manager (WAR upload). Status: **Highly Vulnerable**.
-            - **10.150.21.3 (CORE-GATEWAY)** — Cisco mgmt 23/443. Status: **Secured / Pivot Required**.
-        """.trimIndent()
-
-        prompt.contains("explain", ignoreCase = true) -> {
-            val path = prompt.substringAfter("module:", "").substringBefore("\n").trim()
-            getOfflineExplanation(path)
-        }
-        prompt.contains("suggest", ignoreCase = true) -> {
-            val host = prompt.substringAfter("host:", "").substringBefore("\n").trim()
-            val os = prompt.substringAfter("os:", "").substringBefore("\n").trim()
-            val ports = prompt.substringAfter("ports:", "").substringBefore("\n").trim()
-            getOfflineSuggestions(host, os, ports)
-        }
-        prompt.contains("console", ignoreCase = true) ||
-            prompt.contains("session", ignoreCase = true) -> getOfflineConsoleAnalysis(prompt)
-
-        else -> """
-            **[Offline Lab Brief]**
-            Your query: "$prompt"
-
-            This response was produced by the bundled offline templates. To use the on-device
-            Gemma 4 model on the NPU, run on an AICore-preview-enrolled device (Galaxy S25/S26).
-        """.trimIndent()
-    }
-
-    private fun getOfflineExplanation(modulePath: String): String = when {
-        modulePath.contains("eternalblue", ignoreCase = true) -> """
-            ### Vulnerability Analysis: MS17-010 (EternalBlue)
-            - **Type**: SMBv1 kernel pool overflow → unauthenticated RCE.
-            - **Mechanism**: malformed multiplexed SMBv1 transactions corrupt the non-paged kernel pool.
-            - **Impact**: SYSTEM-level execution with no credentials.
-
-            ### Mitigations
-            - Disable SMBv1: `Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol`
-            - Apply MS17-010 (KB4013389); restrict tcp/445 at the perimeter.
-        """.trimIndent()
-        modulePath.contains("tomcat", ignoreCase = true) -> """
-            ### Vulnerability Analysis: Tomcat Manager WAR Upload
-            - **Type**: insecure admin endpoint / weak credentials (`tomcat:tomcat`).
-            - **Mechanism**: authenticated manager allows deploying a malicious `.war`.
-            - **Impact**: JVM-level code execution (often `tomcat`/`www-data`).
-
-            ### Mitigations
-            - Strong creds for `manager-gui`/`manager-script`; bind the manager to localhost.
-        """.trimIndent()
-        else -> """
-            ### Module Analysis
-            - **Module**: ${modulePath.ifBlank { "(unspecified)" }}
-            - **Goal**: structured checks for missing patches / exposed services.
-
-            ### Best Practices
-            - Obtain authorization; document CVEs; verify IDS/IPS detection of the test pattern.
-        """.trimIndent()
-    }
-
-    private fun getOfflineSuggestions(hostIp: String, os: String, openServices: String): String = """
-        ### Recommendations for $hostIp ($os)
-        Open ports: `$openServices`
-
-        1. **Recon**: confirm service banners with a focused port scan.
-        2. **Pathway**: ${if (os.contains("windows", ignoreCase = true)) "Windows + 445 open → check MS17-010 (EternalBlue)." else "Linux web stack on 80 → check Tomcat manager upload / weak SSH keys."}
-        3. **Defense exercise**: write a Snort rule that detects this banner/request before exploiting.
-        4. **Evidence**: capture hashes/screenshots into the workspace portfolio.
-    """.trimIndent()
-
-    private fun getOfflineConsoleAnalysis(logs: String): String = """
-        ### Log & Terminal Analysis
-        - **Phase**: post-exploitation privilege capture.
-        - **Observed**: Meterpreter staged, `getuid` → NT AUTHORITY\SYSTEM, SAM hashdump performed.
-        - **Defensive takeaways**: UAC bypassed; legacy NTLM hashes present — enforce Kerberos
-          and disable NTLM to block Pass-the-Hash pivots.
     """.trimIndent()
 }

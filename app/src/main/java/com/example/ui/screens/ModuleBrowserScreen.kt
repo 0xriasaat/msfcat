@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,6 +25,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.*
+import kotlinx.coroutines.launch
 
 @Composable
 fun ModuleBrowserScreen(
@@ -35,6 +38,11 @@ fun ModuleBrowserScreen(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var selectedTypeFilter by remember { mutableStateOf<ModuleType?>(null) }
+    val coroutineScope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var checkResult by remember { mutableStateOf<String?>(null) }
+    var running by remember { mutableStateOf(false) }
+    var runResult by remember { mutableStateOf<String?>(null) }
 
     val filteredModules = modules.filter {
         (searchQuery.isBlank() || it.name.contains(searchQuery, ignoreCase = true) || it.path.contains(searchQuery, ignoreCase = true)) &&
@@ -349,26 +357,78 @@ fun ModuleBrowserScreen(
 
                         Spacer(modifier = Modifier.height(16.dp))
 
-                        // Launch execution controls
-                        Button(
-                            onClick = { onLaunchExploit(selectedModule) },
+                        // Launch + Check execution controls
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (selectedModule.type == ModuleType.EXPLOIT) Color(0xFFC62828) else MaterialTheme.colorScheme.primary,
-                                contentColor = Color.White
-                            )
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                if (selectedModule.type == ModuleType.EXPLOIT) Icons.Default.Bolt else Icons.Default.PlayArrow,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = if (selectedModule.type == ModuleType.EXPLOIT) "Launch Active Cyber Audit Module" else "Execute Auxiliary module",
-                                fontWeight = FontWeight.Bold
-                            )
+                            if (selectedModule.type == ModuleType.EXPLOIT) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val targetIp = (selectedModule.options["RHOSTS"] ?: selectedModule.options["RHOST"])?.currentValue.orEmpty()
+                                        checking = true
+                                        checkResult = null
+                                        coroutineScope.launch {
+                                            val res = MsfRepository.checkExploit(selectedModule.path, targetIp)
+                                            checking = false
+                                            checkResult = res
+                                        }
+                                    },
+                                    enabled = !checking,
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    if (checking) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Default.Verified, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Check", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    if (selectedModule.type == ModuleType.EXPLOIT) {
+                                        onLaunchExploit(selectedModule)
+                                    } else {
+                                        // Auxiliary / post: run via console and show the gathered output.
+                                        running = true
+                                        runResult = null
+                                        val mod = selectedModule
+                                        coroutineScope.launch {
+                                            val res = MsfRepository.runModule(mod)
+                                            running = false
+                                            runResult = res
+                                        }
+                                    }
+                                },
+                                enabled = !running,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (selectedModule.type == ModuleType.EXPLOIT) Color(0xFFC62828) else MaterialTheme.colorScheme.primary,
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                if (running) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                                } else {
+                                    Icon(
+                                        if (selectedModule.type == ModuleType.EXPLOIT) Icons.Default.Bolt else Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = when (selectedModule.type) {
+                                        ModuleType.EXPLOIT -> "Launch"
+                                        ModuleType.POST -> "Run on Session"
+                                        else -> "Run Auxiliary"
+                                    },
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 } else {
@@ -433,5 +493,43 @@ fun ModuleBrowserScreen(
                     .padding(vertical = 12.dp, horizontal = 4.dp)
             )
         }
+    }
+
+    // Exploit `check` result dialog.
+    checkResult?.let { result ->
+        AlertDialog(
+            onDismissRequest = { checkResult = null },
+            title = { Text("Check Result") },
+            text = {
+                Text(
+                    text = result,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = { TextButton(onClick = { checkResult = null }) { Text("Close") } }
+        )
+    }
+
+    // Auxiliary / post module run output dialog.
+    runResult?.let { result ->
+        AlertDialog(
+            onDismissRequest = { runResult = null },
+            title = { Text("Module Output") },
+            text = {
+                Text(
+                    text = result,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = { TextButton(onClick = { runResult = null }) { Text("Close") } }
+        )
     }
 }
