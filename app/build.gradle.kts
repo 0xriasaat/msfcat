@@ -22,11 +22,10 @@ android {
 
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      storeFile = file("${rootDir}/msfcat-release.jks")
+      storePassword = System.getenv("STORE_PASSWORD") ?: "Msfcat@2026#Secure"
+      keyAlias = "msfcat"
+      keyPassword = System.getenv("KEY_PASSWORD") ?: "Msfcat@2026#Secure"
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")
@@ -62,7 +61,7 @@ android {
 // to match the convention used in Web projects.
 secrets {
   propertiesFileName = ".env"
-  defaultPropertiesFileName = ".env.example"
+  defaultPropertiesFileName = ".env"
 }
 
 // Some unused dependencies are commented out below instead of being removed.

@@ -17,6 +17,7 @@ local.properties
 .env
 .env.example
 debug.keystore
+*.jks
 .claude/
 CLAUDE.md
 metadata.json
