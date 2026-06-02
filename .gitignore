@@ -15,4 +15,8 @@
 .cxx
 local.properties
 .env
+.env.example
 debug.keystore
+.claude/
+CLAUDE.md
+metadata.json
